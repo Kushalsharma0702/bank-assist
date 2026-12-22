@@ -1,396 +1,197 @@
-# Banking Voice Assistant - Complete System Architecture
+# Bank Assist: Multilingual Banking & Collections Voice Agent
 
-A production-grade multilingual banking voice assistant system with real-time Khmer and English support.
+![Status](https://img.shields.io/badge/status-working%20prototype-orange)
+![Python](https://img.shields.io/badge/python-3.11-blue)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.104-009688)
+![React](https://img.shields.io/badge/React-18-61dafb)
+![AWS Bedrock](https://img.shields.io/badge/LLM-Claude%20on%20AWS%20Bedrock-ff9900)
 
-## 📋 Project   
+A voice agent for banking and loan-collections conversations. A customer speaks in their own language; the system transcribes the speech, works out what they want, runs the matching workflow, writes a short reply with Claude, and speaks it back in the same language. It also supports full-duplex calls where the customer can interrupt the bot mid-sentence (barge-in).
 
+> **Status: working prototype.** The speech, translation, intent and LLM stages run end to end against live cloud services. It is not connected to any real core-banking or CRM system (see [Known limitations](#known-limitations)).
+
+## What it does
+
+- **Speech in, speech out** in 38 configured locales, including Hindi, Bengali, Gujarati, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu, English and Khmer.
+- **Region-aware speech engines.** `region=India` uses Sarvam (`saaras:v3` for STT, `bulbul:v3` for TTS). Any other region uses Azure Speech.
+- **Fast intent detection.** A sentence-transformers model (`all-MiniLM-L6-v2`) matches the English translation against example phrases for 17 banking and collections intents using cosine similarity. If confidence is below `0.60`, it falls back to Claude on Bedrock, with a 4 second timeout and a fall back to the cosine result.
+- **Workflow engine.** Each intent maps to an action, an `escalate` flag and a `send_paylink` flag, which the response generator and downstream systems can use.
+- **Short, spoken-style replies** from Claude on AWS Bedrock, with a collections-aware system prompt (empathy, partial-payment offers, commitment to pay).
+- **Full-duplex barge-in** over WebSocket: the microphone stays open while the bot speaks, a voice-activity detector watches for the customer talking over it, and the bot stops and listens.
+- **React web client** (`VoiceAssistant` and `ConversationBot` components) that talks to the REST and WebSocket endpoints below.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U[Customer audio] --> STT{Region}
+    STT -->|India| S1[Sarvam STT]
+    STT -->|Other| S2[Azure Speech STT]
+    S1 --> T1[Azure Translator<br/>to English]
+    S2 --> T1
+    T1 --> IR[Semantic intent router<br/>MiniLM cosine, 17 intents]
+    IR -->|confidence below 0.60| LLM1[Claude fallback<br/>Bedrock]
+    IR --> WF[Workflow engine]
+    LLM1 --> WF
+    WF --> R[Claude response<br/>Bedrock]
+    R --> T2[Azure Translator<br/>to customer language]
+    T2 --> TTS{Region}
+    TTS -->|India| S3[Sarvam TTS]
+    TTS -->|Other| S4[Azure Neural TTS]
+    S3 --> O[Spoken reply]
+    S4 --> O
 ```
-vsco/
-├── backend/
-│   ├── main.py                 # FastAPI server with voice processing pipeline
-│   ├── requirements.txt        # Python dependencies
-│   └── package.json            # Node metadata
-├── frontend/
-│   ├── src/
-│   │   ├── components/
-│   │   │   ├── VoiceAssistant.jsx    # Main React component
-│   │   │   └── VoiceAssistant.css    # Styling
-│   │   ├── main.jsx            # Entry point
-│   │   └── index.css           # Global styles
-│   ├── index.html              # HTML template
-│   ├── package.json            # Dependencies
-│   ├── vite.config.js          # Vite configuration
-│   └── .env.example            # Environment template
-├── docker-compose.yml          # Container orchestration
-├── Dockerfile.backend          # Backend container
-├── Dockerfile.frontend         # Frontend container
-├── nginx.conf                  # Nginx reverse proxy
-└── README.md                   # This file
-```
 
-## 🏗️ System Architecture
+Request path, as implemented in `backend/core/pipeline_orchestrator.py`:
+`Audio → STT → Translate → Intent router → Workflow → Claude response → Translate to native language → TTS → PipelineResult`. Every stage reports its own status and latency in `pipeline_stages`.
 
-### Backend (Python FastAPI)
+### Intents
 
-**Modules:**
+`GREETING`, `BALANCE`, `STATEMENT`, `CARD_BLOCK`, `TX_DISPUTE`, `KYC_STATUS`, `EMI_DUE`, `FORECLOSURE`, `ADDRESS_CHANGE`, `COLLECTIONS_PTP`, `COLLECTIONS_PAYLINK`, `PAYMENT_DIFFICULTY`, `PARTIAL_PAYMENT`, `FULL_PAYMENT`, `CALLBACK`, `REQUEST_AGENT`, `THANKS`. Defined in `backend/models/intent_models.py`.
 
-1. **SpeechRecognitionModule**
-   - Azure Speech SDK integration
-   - Audio transcription (Khmer/English)
-   - Non-blocking processing
+### Full-duplex session (`/ws/duplex`)
 
-2. **TranslationEngine**
-   - Khmer → English translation
-   - English → Khmer translation
-   - Uses Claude via AWS Bedrock
+- The browser streams 16 kHz, 16-bit mono PCM continuously, including while the bot is speaking.
+- An **echo gate** stops microphone audio reaching STT while the bot is talking, so the bot does not transcribe itself.
+- A **VAD loop** with an adaptive noise floor, a grace period and a sustained-speech requirement decides when the customer really is interrupting. A rolling PCM buffer replays the first words after a barge-in so nothing is lost.
+- Claude's reply is streamed and split into phrases so audio starts before the full answer exists. TTS is synthesised in memory and sent as WAV frames, with light SSML humanisation.
+- Hang-up phrases ("bye", "end call") and terminal intents (`THANKS`, `REQUEST_AGENT`) end the call.
 
-3. **IntentEngine**
-   - Intent classification (12 banking intents)
-   - Confidence scoring
-   - Claude-powered analysis
+## API
 
-4. **ResponseGenerator**
-   - Pre-built banking responses
-   - Intent-based reply generation
-   - Multi-language support
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/health` | Liveness check |
+| `GET` | `/languages` | Configured locales with names and TTS voices |
+| `POST` | `/voice-input` | Upload a recorded clip (`file`, plus `language` and `region` query params); returns the full pipeline result |
+| `POST` | `/text-input` | Same pipeline without STT (`text`, `language`, `region` in JSON) |
+| `GET` | `/audio/{filename}` | Fetch a generated TTS WAV |
+| `WS` | `/ws/duplex?language=&output_language=&region=` | Full-duplex voice call with barge-in |
+| `WS` | `/ws/conversation` | Turn-based voice call using silence detection |
 
-5. **TTSModule**
-   - Azure Text-to-Speech
-   - Khmer voice synthesis
-   - WAV file output
+Interactive docs are served by FastAPI at `/docs` when the backend is running.
 
-6. **VoiceProcessingPipeline**
-   - Orchestrates complete workflow
-   - Async processing
-   - Error handling
+`/ws/duplex` messages. Client to server: binary PCM frames, `{"type":"start"}`, `{"type":"playback_done"}`, `{"type":"hangup"}`. Server to client: JSON events (`state`, `partial`, `final`, `intent`, `token`, `sentence`, `tts_stop`, `turn_end`, `ended`, `error`) and binary WAV frames.
 
-### Frontend (React + Vite)
+## Tech stack
 
-**Features:**
+| Layer | Technology |
+|---|---|
+| API | Python 3.11, FastAPI, Uvicorn, WebSockets, Pydantic |
+| Speech | Azure Speech SDK, Sarvam AI (`sarvamai`) |
+| Translation | Azure Translator |
+| Intent | sentence-transformers (`all-MiniLM-L6-v2`), cosine similarity |
+| LLM | Claude on AWS Bedrock (`boto3`), model set by `CLAUDE_MODEL_ID` |
+| Audio | pydub + ffmpeg, librosa |
+| Web client | React 18, Vite 5, axios |
+| Packaging | Docker (backend and frontend), Nginx config for the frontend |
 
-- Real-time microphone input
-- Language selection (Khmer/English)
-- Live processing indicators
-- Text input for testing
-- Speech transcription display
-- Intent detection visualization
-- Confidence scoring
-- Response playback
-- Responsive design
-
-## 🚀 Quick Start
+## Getting started
 
 ### Prerequisites
 
-- Python 3.10+
-- Node.js 18+
-- Docker & Docker Compose (optional)
-- Azure Speech Services credentials
-- AWS Bedrock access with Claude model
+- Python 3.11 and `ffmpeg` on your PATH
+- Node.js 18+ (for the web client)
+- Credentials for Azure Speech, Azure Translator, AWS Bedrock (Claude model access enabled in your region) and, for India mode, Sarvam
 
-### Setup Environment
-
-1. **Create .env file:**
-
-```bash
-cp .env.example .env
-```
-
-2. **Fill in credentials:**
-
-```env
-AZURE_SPEECH_KEY=your_azure_key
-AZURE_SPEECH_REGION=southeastasia
-AWS_ACCESS_KEY_ID=your_aws_key
-AWS_SECRET_ACCESS_KEY=your_aws_secret
-AWS_REGION=ap-south-1
-CLAUDE_MODEL_ID=anthropic.claude-3-haiku-20240307-v1:0
-```
-
-### Local Development
-
-#### Backend
+### Run the backend
 
 ```bash
 cd backend
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python main.py
+cp .env.example .env        # then fill in your keys
+uvicorn main:app --host 0.0.0.0 --port 8080 --reload
 ```
 
-Backend runs on: `http://localhost:8000`
+Check it:
 
-#### Frontend
+```bash
+curl http://localhost:8080/health
+
+curl -X POST http://localhost:8080/text-input \
+  -H "Content-Type: application/json" \
+  -d '{"text": "I want to pay my EMI this week", "language": "en-US", "region": "Others"}'
+```
+
+The first start loads the sentence-transformers model and pre-encodes the example phrases, so it takes a little longer than later requests.
+
+### Run the web client
 
 ```bash
 cd frontend
 npm install
-npm run dev
+VITE_API_URL=http://localhost:8080 npm run dev
 ```
 
-Frontend runs on: `http://localhost:5173`
+Open http://localhost:5173.
 
-### Docker Deployment
+### Docker
+
+`backend/Dockerfile` builds a `python:3.11-slim` image with ffmpeg and CPU-only PyTorch, bakes in the intent model, runs as a non-root user, exposes port `8080` and defines a `/health` health check.
 
 ```bash
-docker-compose up --build
+cd backend
+docker build -t bank-assist-backend .
+docker run --rm -p 8080:8080 --env-file .env bank-assist-backend
 ```
 
-- Backend: `http://localhost:8000`
-- Frontend: `http://localhost:5173`
+`deploy/deploy_ec2.py` builds both images, pushes them to ECR and restarts the services on an EC2 host through SSM. See `deploy/README.md` for the details; parts of that file still describe an earlier App Runner flow.
 
-## 📡 API Endpoints
+## Configuration
 
-### Health Check
+Copy `backend/.env.example` to `backend/.env`.
 
-```bash
-GET /health
-```
+| Variable | Purpose | Default in `.env.example` |
+|---|---|---|
+| `AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION` | Azure STT and TTS | region `southeastasia` |
+| `SARVAM_API_KEY` | Sarvam STT and TTS (India mode) | none |
+| `SARVAM_STT_MODEL`, `SARVAM_TTS_MODEL`, `SARVAM_TTS_SPEAKER` | Sarvam models and voice | `saaras:v3`, `bulbul:v3`, `shubh` |
+| `AZURE_TRANSLATOR_KEY`, `AZURE_TRANSLATOR_REGION`, `AZURE_TRANSLATOR_ENDPOINT` | Translation | region `southeastasia` |
+| `AWS_REGION` | Bedrock region | `ap-southeast-1` |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Optional. Leave empty to use an IAM role | none |
+| `CLAUDE_MODEL_ID` | Bedrock model for responses and intent fallback | `anthropic.claude-3-5-sonnet-20240620-v1:0` |
 
-Response:
-```json
-{
-  "status": "healthy",
-  "timestamp": "2024-01-01T12:00:00",
-  "service": "Banking Voice Assistant API"
-}
-```
+Never commit a real `.env` file.
 
-### Voice Input
-
-```bash
-POST /voice-input?language=km-KH
-Content-Type: multipart/form-data
-
-file: <audio_file>
-```
-
-Response:
-```json
-{
-  "language": "km-KH",
-  "transcript": "ខ្ញុំចង់សងប្រាក់",
-  "english_translation": "I want to make a payment",
-  "intent": "FULL_PAYMENT",
-  "confidence": 0.95,
-  "response_en": "I can help you make a payment.",
-  "response_kh": "ខ្ញុំអាចជួយអ្នកបង់ប្រាក់បាន។",
-  "tts_audio_url": "/audio/tts_1234567890.wav",
-  "processing_time": 2.34
-}
-```
-
-### Text Input
-
-```bash
-POST /text-input
-Content-Type: application/json
-
-{
-  "text": "ខ្ញុំចង់សងប្រាក់",
-  "language": "km-KH"
-}
-```
-
-## 🎯 Supported Intents
-
-- **GREETING** - General greetings
-- **ACCOUNT_INQUIRY** - Account details
-- **TRANSACTION_INQUIRY** - Transaction history
-- **FULL_PAYMENT** - Full amount payment
-- **PARTIAL_PAYMENT** - Partial payment
-- **PAYMENT_DIFFICULTY** - Payment issues
-- **PROMISE_TO_PAY** - Promise to pay later
-- **DISPUTE** - Transaction dispute
-- **CALL_BACK** - Request callback
-- **HUMAN_AGENT** - Request human support
-- **NOT_INTERESTED** - Not interested
-- **UNKNOWN** - Unable to classify
-
-## 🔄 Voice Pipeline Flow
+## Project structure
 
 ```
-User Speech
-    ↓
-Microphone Input (Browser)
-    ↓
-Send Audio to Backend
-    ↓
-Azure Speech-to-Text
-    ↓
-Language Detection
-    ↓
-Translation (Khmer → English if needed)
-    ↓
-Claude Intent Detection
-    ↓
-Intent Classification
-    ↓
-Response Generation
-    ↓
-Translation (English → Khmer)
-    ↓
-Azure Text-to-Speech
-    ↓
-Return Result to Frontend
-    ↓
-Display Results & Play Audio
+backend/
+├── main.py                    # FastAPI app, CORS, router wiring, intent-model warm-up
+├── config.py                  # Environment config and Bedrock client
+├── core/
+│   └── pipeline_orchestrator.py   # STT → translate → intent → workflow → LLM → TTS
+├── models/
+│   └── intent_models.py       # Locales, intent examples, workflow config, Pydantic models
+├── routers/
+│   ├── voice_router.py        # /voice-input, /text-input, /health, /languages, /audio
+│   ├── duplex_router.py       # /ws/duplex: full-duplex barge-in
+│   ├── conversation_router.py # /ws/conversation: turn-based call
+│   └── interruption_ws.py     # Interruption / voice-activity WebSocket
+├── services/                  # stt, tts, sarvam_*, translation, intent_router,
+│                              # response, workflow_engine, audio_preprocessing, session manager
+├── tests/test_engines_e2e.py
+└── Dockerfile
+frontend/                      # React + Vite client (ConversationBot, VoiceAssistant)
+deploy/                        # ECR / EC2 / S3 deployment scripts
 ```
 
-## 📊 Performance Metrics
+## Known limitations
 
-- **Speech Recognition:** < 2 seconds
-- **Translation:** < 1 second
-- **Intent Detection:** < 2 seconds
-- **TTS Synthesis:** < 3 seconds
-- **Total Latency:** < 8 seconds
+This is a prototype, and I would rather say so than oversell it.
 
-## 🔐 Security Considerations
+- **No real banking integration.** The workflow engine returns an action label and flags; it does not call a core-banking, loan or CRM system. Balances, EMI amounts and similar figures in replies are illustrative values from the system prompt, not customer data.
+- **No authentication.** The HTTP and WebSocket endpoints are open and CORS allows all origins. Add auth and tighten CORS before exposing it anywhere.
+- **Depends on four cloud services** (Azure Speech, Azure Translator, AWS Bedrock, Sarvam for India mode). There is no offline mode.
+- **Latency is not benchmarked in this repo.** The pipeline chains several network calls, so end-to-end time depends on region and load. The duplex path was optimised for first-audio time (parallel translate and intent, phrase-level flushing, cached Bedrock client), but there are no published measurements.
+- **Tests are minimal.** There is one end-to-end engine test script and no CI configuration.
+- **Stale documents.** `ARCHITECTURE.md`, `SETUP.md` and some other markdown files in the repo root were written for earlier iterations and may not match the current code. This README and the source are the reference.
 
-1. **Audio Files**: Deleted immediately after processing
-2. **API Authentication**: Can be added via API keys
-3. **CORS**: Configured for production use
-4. **Input Validation**: Pydantic models with validation
-5. **Error Handling**: No sensitive info in error messages
+## Roadmap
 
-## 📝 Logging
-
-Backend logs include:
-- Timestamp
-- Log level (INFO, ERROR, WARNING)
-- Module name
-- Message with emoji indicators
-
-Example:
-```
-14:30:45 | INFO     | VoiceProcessingPipeline  | 📝 Processing text input (km-KH): ខ្ញុំចង់សងប្រាក់
-14:30:46 | INFO     | TranslationEngine        | 🌐 TRANSLATION: I want to make a payment
-14:30:47 | INFO     | IntentEngine             | 🎯 Intent: FULL_PAYMENT | Confidence: 0.95
-```
-
-## 🛠️ Configuration
-
-### Environment Variables
-
-```env
-# Azure Speech
-AZURE_SPEECH_KEY=your_key
-AZURE_SPEECH_REGION=southeastasia
-
-# AWS Bedrock
-AWS_ACCESS_KEY_ID=your_key
-AWS_SECRET_ACCESS_KEY=your_secret
-AWS_REGION=ap-south-1
-CLAUDE_MODEL_ID=anthropic.claude-3-haiku-20240307-v1:0
-```
-
-## 🧪 Testing
-
-### Manual Testing
-
-1. Start backend: `python main.py`
-2. Start frontend: `npm run dev`
-3. Open browser: `http://localhost:5173`
-4. Click "Start Recording" or use text input
-
-### Text Input Testing (Recommended for initial testing)
-
-Use the text input feature to test without microphone:
-- Enter Khmer text
-- Click "Send Text"
-- View results and listen to audio response
-
-## 📦 Deployment
-
-### Production Checklist
-
-- [ ] Environment variables configured
-- [ ] HTTPS enabled
-- [ ] CORS settings reviewed
-- [ ] Rate limiting implemented
-- [ ] Monitoring set up
-- [ ] Backup strategy defined
-- [ ] Load balancing configured
-
-### Docker Deployment
-
-```bash
-docker-compose -f docker-compose.yml up -d
-```
-
-## 🐛 Troubleshooting
-
-### Backend Issues
-
-**Issue**: Azure Speech SDK error
-```
-Solution: Verify AZURE_SPEECH_KEY and AZURE_SPEECH_REGION
-```
-
-**Issue**: AWS Bedrock authentication failed
-```
-Solution: Check AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
-```
-
-**Issue**: Audio file not found
-```
-Solution: Check /tmp directory permissions
-```
-
-### Frontend Issues
-
-**Issue**: Microphone not working
-```
-Solution: Allow microphone permission in browser
-```
-
-**Issue**: API not responding
-```
-Solution: Verify backend is running on port 8000
-```
-
-**Issue**: Audio playback not working
-```
-Solution: Check browser audio permissions
-```
-
-## 📚 API Documentation
-
-Full OpenAPI documentation available at:
-- Backend: `http://localhost:8000/docs` (Swagger UI)
-- Backend: `http://localhost:8000/redoc` (ReDoc)
-
-## 🤝 Contributing
-
-Contributions welcome! Please follow:
-1. Code style: PEP 8 (Python), ESLint (JavaScript)
-2. Add tests for new features
-3. Update documentation
-4. Submit pull request
-
-## 📄 License
-
-MIT License - See LICENSE file for details
-
-## 📞 Support
-
-For issues and questions:
-- Check logs for error details
-- Verify all credentials are correct
-- Test with text input first (no microphone issues)
-- Review API documentation
-
-## 🎯 Roadmap
-
-- [ ] Multi-user support with sessions
-- [ ] Conversation history storage
-- [ ] Advanced NLP for better intent detection
-- [ ] Support for more languages
-- [ ] Real-time transcription display
-- [ ] Analytics dashboard
-- [ ] Mobile app support
-
----
-
-**Version:** 1.0.0  
-**Last Updated:** March 6, 2026  
-**Status:** Production Ready
+- Replace the illustrative figures with a real data adapter behind the workflow engine.
+- Authentication, rate limiting and per-call audit logging.
+- Automated tests for the intent router and pipeline with mocked cloud services.
+- Latency benchmarks per stage and per region.
+- Clean up the repository (build artefacts and scratch scripts).
