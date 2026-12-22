@@ -23,7 +23,7 @@ A voice agent for banking and loan-collections conversations. A customer speaks 
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TD
     U[Customer audio] --> STT{Region}
     STT -->|India| S1[Sarvam STT]
     STT -->|Other| S2[Azure Speech STT]
